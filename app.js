@@ -2,6 +2,11 @@
   'use strict';
 
   const STORAGE_KEY = 'jst_people_booking_v2';
+  const CLOUD_CFG_KEY = 'jst_people_booking_cloud_cfg';
+  const AUTHOR_KEY = 'jst_people_booking_author';
+  const APP_VERSION = 'v0.0.0';
+  const DEMO_START_DATE = '2026-12-10';
+  const DEMO_DURATION_DAYS = 30;
   const THAI_WEEKDAYS = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'];
   const THAI_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 
@@ -17,6 +22,16 @@
   let isPainting = false;
   let editingCellContext = null; // { kind: 'team'|'site', rowId, date }
   let editingTeamId = null;
+
+  // Cloud Sync State
+  let supabaseClient = null;
+  let cloudChannel = null;
+  let cloudConnected = false;
+  let cloudErrorMsg = '';
+  let syncNotice = null; // { kind: 'info'|'warn', html: string }
+  let lastSelfPublishAt = 0;
+  let lastSelfPublishId = null;
+  let forceOverwriteNextPublish = false;
 
   // ==================== State Management ====================
   function loadState() {
@@ -35,7 +50,11 @@
     return { activeProjectId: blank.id, projects: [blank] };
   }
 
-  function saveState() {
+  function saveState(markDirty = true) {
+    if (markDirty) {
+      const proj = getProject();
+      if (proj) proj._dirty = true;
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
     } catch (e) {
@@ -352,10 +371,412 @@
 
     renderProjectSelector();
     renderHeader(project, analytics);
+    renderCloudStatus(project);
+    renderSyncBanner();
     renderConflictBanner(conflicts);
     renderBrushSelects(project);
     renderTimeline(project, dates, conflicts);
     renderSummaries(project, analytics);
+  }
+
+  // ==================== Cloud Sync (Supabase + Draft/Publish) ====================
+  function getCloudConfig() {
+    try {
+      const raw = localStorage.getItem(CLOUD_CFG_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.url && parsed.anonKey) {
+          return { url: parsed.url.trim(), anonKey: parsed.anonKey.trim(), source: 'local' };
+        }
+      }
+    } catch (e) {
+      console.warn('Could not read cloud config:', e);
+    }
+    const cfg = window.SUPABASE_CONFIG || {};
+    if (cfg.url && cfg.anonKey) {
+      return { url: String(cfg.url).trim(), anonKey: String(cfg.anonKey).trim(), source: 'file' };
+    }
+    return null;
+  }
+
+  function stripInternalFields(project) {
+    const clean = JSON.parse(JSON.stringify(project));
+    delete clean._dirty;
+    delete clean._cloudVersion;
+    delete clean._updatedBy;
+    delete clean._updateNote;
+    delete clean._updatedAt;
+    delete clean._remoteLatest;
+    return clean;
+  }
+
+  function formatRelativeThaiTime(iso) {
+    if (!iso) return '';
+    try {
+      const d = new Date(iso);
+      return d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }) + ' น.';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function renderCloudStatus(project) {
+    const dot = document.getElementById('cloudDot');
+    const textEl = document.getElementById('cloudStatusText');
+    const pubBtn = document.getElementById('btnPublishCloud');
+    if (!dot || !textEl || !pubBtn) return;
+
+    dot.className = 'cloud-dot';
+
+    if (!supabaseClient) {
+      textEl.textContent = 'เชื่อม Cloud';
+      pubBtn.hidden = true;
+      return;
+    }
+
+    if (cloudErrorMsg) {
+      dot.classList.add('error');
+      textEl.textContent = 'Cloud ขัดข้อง';
+      pubBtn.hidden = false;
+      return;
+    }
+
+    const isDirty = !!(project && (project._dirty || !project._cloudVersion));
+    if (isDirty) {
+      dot.classList.add('draft');
+      textEl.textContent = project && project._cloudVersion ? `Draft (จาก v${project._cloudVersion})` : 'Draft (ยังไม่ส่งขึ้นทีม)';
+      pubBtn.hidden = false;
+    } else {
+      dot.classList.add('synced');
+      const vText = project && project._cloudVersion ? `v${project._cloudVersion}` : 'ซิงก์แล้ว';
+      textEl.textContent = `ซิงก์ทีม (${vText})`;
+      pubBtn.hidden = true;
+    }
+  }
+
+  function renderSyncBanner() {
+    const banner = document.getElementById('syncBanner');
+    if (!banner) return;
+    if (!syncNotice) {
+      banner.hidden = true;
+      banner.innerHTML = '';
+      return;
+    }
+    banner.hidden = false;
+    banner.className = `sync-banner no-print ${syncNotice.kind === 'warn' ? 'is-warning' : ''}`;
+    banner.innerHTML = `
+      <div>${syncNotice.html}</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        ${syncNotice.actionHtml || ''}
+        <button type="button" class="btn btn-ghost btn-xs" id="btnDismissSyncBanner">✕</button>
+      </div>`;
+    const dismissBtn = document.getElementById('btnDismissSyncBanner');
+    if (dismissBtn) {
+      dismissBtn.addEventListener('click', () => {
+        syncNotice = null;
+        renderSyncBanner();
+      });
+    }
+    const applyRemoteBtn = document.getElementById('btnApplyRemoteProject');
+    if (applyRemoteBtn) {
+      applyRemoteBtn.addEventListener('click', () => {
+        const cur = getProject();
+        if (cur && cur._remoteLatest) {
+          if (!confirm('การโหลดของใหม่จะแทนที่ Draft ที่คุณแก้ค้างอยู่ ยืนยันหรือไม่?')) return;
+          const latest = cur._remoteLatest;
+          const idx = appState.projects.findIndex((p) => p.id === cur.id);
+          if (idx >= 0) {
+            appState.projects[idx] = {
+              ...latest.data,
+              id: cur.id,
+              _cloudVersion: latest.version,
+              _updatedBy: latest.updated_by,
+              _updateNote: latest.update_note,
+              _updatedAt: latest.updated_at,
+              _dirty: false
+            };
+          }
+          syncNotice = null;
+          saveState(false);
+          render();
+        }
+      });
+    }
+  }
+
+  async function initCloudClient(autoPull = true) {
+    if (cloudChannel && supabaseClient) {
+      try {
+        await supabaseClient.removeChannel(cloudChannel);
+      } catch (e) {}
+      cloudChannel = null;
+    }
+
+    const cfg = getCloudConfig();
+    if (!cfg || !window.supabase || !window.supabase.createClient) {
+      supabaseClient = null;
+      cloudConnected = false;
+      renderCloudStatus(getProject());
+      return false;
+    }
+
+    try {
+      supabaseClient = window.supabase.createClient(cfg.url, cfg.anonKey);
+      cloudConnected = true;
+      cloudErrorMsg = '';
+      if (autoPull) {
+        await pullFromCloud({ silent: true });
+      }
+      subscribeRealtime();
+      render();
+      return true;
+    } catch (e) {
+      console.error('Supabase init error:', e);
+      cloudErrorMsg = e.message || 'ไม่สามารถเชื่อมต่อ Supabase ได้';
+      supabaseClient = null;
+      cloudConnected = false;
+      render();
+      return false;
+    }
+  }
+
+  async function pullFromCloud({ silent = false } = {}) {
+    if (!supabaseClient) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Cloud' };
+    try {
+      const { data: rows, error } = await supabaseClient
+        .from('booking_projects')
+        .select('*')
+        .eq('deleted', false)
+        .order('updated_at', { ascending: false });
+
+      if (error) throw error;
+
+      const remoteList = rows || [];
+      const localMap = new Map(appState.projects.map((p) => [p.id, p]));
+      const nextProjects = [];
+
+      remoteList.forEach((row) => {
+        const existingLocal = localMap.get(row.id);
+        if (existingLocal && existingLocal._dirty) {
+          // Keep user's active local draft intact, attach remote latest metadata
+          if (!existingLocal._cloudVersion || row.version > existingLocal._cloudVersion) {
+            existingLocal._remoteLatest = row;
+            if (existingLocal.id === appState.activeProjectId) {
+              syncNotice = {
+                kind: 'warn',
+                html: `🔔 มีอัปเดตใหม่จากทีม (<strong>v${row.version}</strong> โดย <strong>${escapeHtml(row.updated_by || 'ทีมงาน')}</strong>) แต่คุณมี Draft ที่ยังไม่ได้บันทึกค้างอยู่`,
+                actionHtml: `<button type="button" class="btn btn-outline btn-xs" id="btnApplyRemoteProject">โหลดของทีมล่าสุด</button>`
+              };
+            }
+          }
+          nextProjects.push(existingLocal);
+        } else {
+          nextProjects.push({
+            ...row.data,
+            id: row.id,
+            _cloudVersion: row.version,
+            _updatedBy: row.updated_by,
+            _updateNote: row.update_note,
+            _updatedAt: row.updated_at,
+            _dirty: false
+          });
+        }
+      });
+
+      // Keep local-only unpublished projects (never sent to cloud yet)
+      appState.projects.forEach((p) => {
+        if (!p._cloudVersion && !nextProjects.some((np) => np.id === p.id)) {
+          nextProjects.push(p);
+        }
+      });
+
+      if (nextProjects.length === 0) {
+        nextProjects.push(window.createBlankProject());
+      }
+
+      appState.projects = nextProjects;
+      if (!appState.projects.some((p) => p.id === appState.activeProjectId)) {
+        appState.activeProjectId = appState.projects[0].id;
+      }
+
+      cloudErrorMsg = '';
+      saveState(false);
+      render();
+      if (!silent) {
+        syncNotice = {
+          kind: 'info',
+          html: `☁️ ดึงข้อมูลล่าสุดจากทีมเรียบร้อย (${remoteList.length} แผนงาน)`
+        };
+        renderSyncBanner();
+      }
+      return { ok: true, count: remoteList.length };
+    } catch (e) {
+      console.error('Pull cloud failed:', e);
+      cloudErrorMsg = e.message || 'ดึงข้อมูลไม่สำเร็จ';
+      renderCloudStatus(getProject());
+      return { ok: false, error: cloudErrorMsg };
+    }
+  }
+
+  function subscribeRealtime() {
+    if (!supabaseClient) return;
+    cloudChannel = supabaseClient
+      .channel('booking_projects_realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'booking_projects' },
+        async (payload) => {
+          const row = payload.new || payload.old;
+          if (!row) return;
+          const isRecentSelf = row.id === lastSelfPublishId && Date.now() - lastSelfPublishAt < 3500;
+          if (isRecentSelf) return;
+
+          await pullFromCloud({ silent: true });
+          if (payload.new && !payload.new.deleted) {
+            const by = escapeHtml(payload.new.updated_by || 'ทีมงาน');
+            const note = payload.new.update_note ? ` — "${escapeHtml(payload.new.update_note)}"` : '';
+            const time = formatRelativeThaiTime(payload.new.updated_at);
+            const cur = getProject();
+            if (!(cur && cur.id === payload.new.id && cur._dirty)) {
+              syncNotice = {
+                kind: 'info',
+                html: `🔔 <strong>อัปเดตตารางล่าสุดแล้ว</strong> โดย <strong>${by}</strong>${note} (${time})`
+              };
+              renderSyncBanner();
+            }
+          }
+        }
+      )
+      .subscribe();
+  }
+
+  async function openPublishModal() {
+    if (!supabaseClient) {
+      openCloudModal();
+      return;
+    }
+    const project = getProject();
+    forceOverwriteNextPublish = false;
+    document.getElementById('publishConflictWarning').hidden = true;
+    document.getElementById('btnConfirmPublish').textContent = '✓ ยืนยันบันทึกอัปเดตให้ทีม';
+    document.getElementById('publishAuthorInput').value = localStorage.getItem(AUTHOR_KEY) || '';
+    document.getElementById('publishNoteInput').value = '';
+
+    const nextVer = (project._cloudVersion || 0) + 1;
+    const lastMeta = project._cloudVersion
+      ? `เวอร์ชันปัจจุบันบนทีม: <strong>v${project._cloudVersion}</strong> (อัปเดตโดย ${escapeHtml(project._updatedBy || '-')} เวลา ${formatRelativeThaiTime(project._updatedAt)})`
+      : 'แผนนี้ยังไม่เคยเผยแพร่ขึ้นระบบกลาง (กำลังจะสร้างเป็น <strong>v1</strong>)';
+
+    document.getElementById('publishInfoBox').innerHTML = `
+      <div>แผนงาน: <strong>${escapeHtml(project.title)}</strong></div>
+      <div>${lastMeta}</div>
+      <div>หลังยืนยัน ระบบจะอัปเดตเป็น <strong>v${nextVer}</strong> ให้ทุกคนในทีมเห็นตรงกันทันที</div>
+    `;
+    document.getElementById('publishModal').hidden = false;
+  }
+
+  async function publishCurrentProject(authorName, updateNote) {
+    if (!supabaseClient) return;
+    const project = getProject();
+    const btn = document.getElementById('btnConfirmPublish');
+    btn.disabled = true;
+    btn.textContent = 'กำลังบันทึก...';
+
+    try {
+      const { data: remote, error: checkErr } = await supabaseClient
+        .from('booking_projects')
+        .select('id, version, updated_by, updated_at, deleted')
+        .eq('id', project.id)
+        .maybeSingle();
+
+      if (checkErr) throw checkErr;
+
+      if (
+        remote &&
+        !remote.deleted &&
+        !forceOverwriteNextPublish &&
+        project._cloudVersion &&
+        remote.version > project._cloudVersion
+      ) {
+        const warnBox = document.getElementById('publishConflictWarning');
+        warnBox.hidden = false;
+        warnBox.innerHTML = `
+          <strong>⚠️ มีคนบันทึกตารางนี้ไปก่อนหน้าคุณ!</strong><br/>
+          คุณเริ่มแก้จาก <strong>v${project._cloudVersion}</strong> แต่บนระบบมี <strong>v${remote.version}</strong> โดย <strong>${escapeHtml(remote.updated_by || 'ทีมงาน')}</strong> (${formatRelativeThaiTime(remote.updated_at)}) แล้ว<br/>
+          หากกด "ยืนยันเขียนทับเวอร์ชันล่าสุด" ข้อมูลของคุณจะทับของเดิมทันที หรือกดยกเลิกแล้วไปกด "ดึงข้อมูลล่าสุด" ในเมนู Cloud ก่อน
+        `;
+        forceOverwriteNextPublish = true;
+        btn.disabled = false;
+        btn.textContent = 'ยืนยันเขียนทับเวอร์ชันล่าสุด';
+        return;
+      }
+
+      const nextVersion = remote ? Number(remote.version) + 1 : 1;
+      const nowIso = new Date().toISOString();
+      const cleanData = stripInternalFields(project);
+
+      lastSelfPublishId = project.id;
+      lastSelfPublishAt = Date.now();
+
+      const { error: upsertErr } = await supabaseClient
+        .from('booking_projects')
+        .upsert({
+          id: project.id,
+          title: project.title,
+          data: cleanData,
+          version: nextVersion,
+          updated_by: authorName,
+          update_note: updateNote,
+          updated_at: nowIso,
+          deleted: false
+        });
+
+      if (upsertErr) throw upsertErr;
+
+      localStorage.setItem(AUTHOR_KEY, authorName);
+      project._cloudVersion = nextVersion;
+      project._updatedBy = authorName;
+      project._updateNote = updateNote;
+      project._updatedAt = nowIso;
+      project._dirty = false;
+      delete project._remoteLatest;
+
+      cloudErrorMsg = '';
+      saveState(false);
+      document.getElementById('publishModal').hidden = true;
+      syncNotice = {
+        kind: 'info',
+        html: `✅ <strong>บันทึกอัปเดตให้ทีมเรียบร้อย (v${nextVersion})</strong> โดย <strong>${escapeHtml(authorName)}</strong> · ทุกคนที่เปิดเว็บจะเห็นตารางล่าสุดนี้ครับ`
+      };
+      render();
+    } catch (e) {
+      console.error('Publish error:', e);
+      alert('บันทึกขึ้นระบบกลางไม่สำเร็จ: ' + (e.message || e));
+    } finally {
+      btn.disabled = false;
+      if (!forceOverwriteNextPublish) {
+        btn.textContent = '✓ ยืนยันบันทึกอัปเดตให้ทีม';
+      }
+    }
+  }
+
+  function openCloudModal() {
+    const cfg = getCloudConfig();
+    document.getElementById('cloudUrlInput').value = cfg ? cfg.url : '';
+    document.getElementById('cloudKeyInput').value = cfg ? cfg.anonKey : '';
+    const msgEl = document.getElementById('cloudTestMessage');
+    if (supabaseClient && !cloudErrorMsg) {
+      msgEl.hidden = false;
+      msgEl.className = 'cloud-test-msg ok';
+      msgEl.textContent = `✓ เชื่อมต่อ Supabase Realtime แล้ว (${cfg && cfg.source === 'file' ? 'จากไฟล์ supabase-config.js' : 'จากเครื่องนี้'})`;
+    } else if (cloudErrorMsg) {
+      msgEl.hidden = false;
+      msgEl.className = 'cloud-test-msg err';
+      msgEl.textContent = `✕ ${cloudErrorMsg}`;
+    } else {
+      msgEl.hidden = true;
+    }
+    document.getElementById('cloudModal').hidden = false;
   }
 
   function renderProjectSelector() {
@@ -1018,37 +1439,58 @@
     document.getElementById('projectSelect').addEventListener('change', (e) => {
       appState.activeProjectId = e.target.value;
       filterSiteId = null;
-      saveState();
+      syncNotice = null;
+      saveState(false);
       render();
     });
 
     document.getElementById('btnNewProject').addEventListener('click', () => {
       const p = window.createBlankProject();
+      p._dirty = true;
       appState.projects.push(p);
       appState.activeProjectId = p.id;
       filterSiteId = null;
-      saveState();
+      saveState(false);
       render();
     });
 
     document.getElementById('btnDuplicateProject').addEventListener('click', () => {
       const cur = getProject();
-      const copy = JSON.parse(JSON.stringify(cur));
+      const copy = stripInternalFields(cur);
       copy.id = 'proj-' + Date.now();
       copy.title = `${cur.title} (สำเนา)`;
+      copy._dirty = true;
       appState.projects.push(copy);
       appState.activeProjectId = copy.id;
-      saveState();
+      saveState(false);
       render();
     });
 
-    function deleteCurrentProject() {
+    async function deleteCurrentProject() {
       const cur = getProject();
       const isLast = appState.projects.length <= 1;
       const msg = isLast
         ? `นี่เป็นแผนสุดท้ายในระบบ ต้องการลบ "${cur.title}" และเริ่มเป็น Template เปล่าใหม่ใช่หรือไม่?`
         : `ต้องการลบแผนงาน "${cur.title}" ใช่หรือไม่?`;
       if (!confirm(msg)) return;
+
+      if (supabaseClient && cur._cloudVersion) {
+        try {
+          lastSelfPublishId = cur.id;
+          lastSelfPublishAt = Date.now();
+          await supabaseClient
+            .from('booking_projects')
+            .update({
+              deleted: true,
+              version: Number(cur._cloudVersion) + 1,
+              updated_by: localStorage.getItem(AUTHOR_KEY) || 'ทีมงาน',
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', cur.id);
+        } catch (e) {
+          console.warn('Cloud soft-delete failed:', e);
+        }
+      }
 
       if (isLast) {
         const fresh = window.createBlankProject();
@@ -1059,12 +1501,77 @@
         appState.activeProjectId = appState.projects[0].id;
       }
       filterSiteId = null;
-      saveState();
+      saveState(false);
       render();
       document.getElementById('settingsModal').hidden = true;
     }
 
     document.getElementById('btnDeleteProjectToolbar').addEventListener('click', deleteCurrentProject);
+
+    // Cloud Sync & Publish Events
+    document.getElementById('btnCloudStatus').addEventListener('click', openCloudModal);
+    document.getElementById('btnPublishCloud').addEventListener('click', openPublishModal);
+
+    document.getElementById('publishForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const author = document.getElementById('publishAuthorInput').value.trim();
+      if (!author) return;
+      const note = document.getElementById('publishNoteInput').value.trim();
+      publishCurrentProject(author, note);
+    });
+
+    document.getElementById('cloudForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = document.getElementById('cloudUrlInput').value.trim();
+      const key = document.getElementById('cloudKeyInput').value.trim();
+      const msgEl = document.getElementById('cloudTestMessage');
+      if (!url || !key) {
+        msgEl.hidden = false;
+        msgEl.className = 'cloud-test-msg err';
+        msgEl.textContent = 'กรุณากรอก Supabase Project URL และ Anon Key ให้ครบ';
+        return;
+      }
+      localStorage.setItem(CLOUD_CFG_KEY, JSON.stringify({ url, anonKey: key }));
+      msgEl.hidden = false;
+      msgEl.className = 'cloud-test-msg ok';
+      msgEl.textContent = 'กำลังทดสอบเชื่อมต่อและดึงข้อมูล...';
+      const ok = await initCloudClient(true);
+      if (ok && !cloudErrorMsg) {
+        msgEl.className = 'cloud-test-msg ok';
+        msgEl.textContent = '✓ เชื่อมต่อและซิงก์ข้อมูลเรียบร้อยแล้ว!';
+      } else {
+        msgEl.className = 'cloud-test-msg err';
+        msgEl.textContent = `✕ เชื่อมต่อไม่สำเร็จ: ${cloudErrorMsg || 'ตรวจสอบ URL / Key หรือรัน supabase_schema.sql ก่อน'}`;
+      }
+    });
+
+    document.getElementById('btnDisconnectCloud').addEventListener('click', async () => {
+      localStorage.removeItem(CLOUD_CFG_KEY);
+      if (cloudChannel && supabaseClient) {
+        try {
+          await supabaseClient.removeChannel(cloudChannel);
+        } catch (e) {}
+      }
+      supabaseClient = null;
+      cloudChannel = null;
+      cloudConnected = false;
+      cloudErrorMsg = '';
+      render();
+      document.getElementById('cloudModal').hidden = true;
+    });
+
+    document.getElementById('btnPullCloudNow').addEventListener('click', async () => {
+      const msgEl = document.getElementById('cloudTestMessage');
+      const res = await pullFromCloud({ silent: false });
+      msgEl.hidden = false;
+      if (res.ok) {
+        msgEl.className = 'cloud-test-msg ok';
+        msgEl.textContent = `✓ ดึงข้อมูลล่าสุดจาก Cloud แล้ว (${res.count} แผน)`;
+      } else {
+        msgEl.className = 'cloud-test-msg err';
+        msgEl.textContent = `✕ ${res.error}`;
+      }
+    });
 
     // View Mode Toggle
     document.getElementById('viewTeamBtn').addEventListener('click', () => {
@@ -1454,7 +1961,26 @@
     });
   }
 
+  function renderDemoFooter() {
+    const el = document.getElementById('appVersionFooter');
+    if (!el) return;
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startMidnight = parseISODate(DEMO_START_DATE);
+    const msPerDay = 24 * 60 * 60 * 1000;
+    const elapsed = Math.floor((todayMidnight - startMidnight) / msPerDay);
+    const daysLeft = DEMO_DURATION_DAYS - Math.max(0, elapsed);
+
+    if (daysLeft > 0) {
+      el.innerHTML = `<span title="เริ่มทดลอง ${DEMO_START_DATE} (ครบกำหนดหลัง ${DEMO_DURATION_DAYS} วัน)">${APP_VERSION} · Demo (เหลือ ${daysLeft} วัน)</span>`;
+    } else {
+      el.innerHTML = `<span title="ครบกำหนด Demo ${DEMO_DURATION_DAYS} วัน (ยังใช้งานต่อได้)">${APP_VERSION} · ครบกำหนด Demo</span>`;
+    }
+  }
+
   // ==================== Init ====================
   bindEvents();
   render();
+  renderDemoFooter();
+  initCloudClient(true);
 })();

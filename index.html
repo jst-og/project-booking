@@ -43,6 +43,16 @@
       <button class="btn btn-ghost btn-sm" id="btnManagePeople">รายชื่อคน</button>
       <button class="btn btn-ghost btn-sm" id="btnProjectSettings">ตั้งค่าแผน</button>
       <div class="toolbar-divider"></div>
+      <div class="cloud-controls" id="cloudControls">
+        <button class="btn btn-cloud btn-sm" id="btnCloudStatus" title="ตั้งค่าการเชื่อมต่อฐานข้อมูลกลาง (Supabase)">
+          <span class="cloud-dot" id="cloudDot"></span>
+          <span id="cloudStatusText">Local</span>
+        </button>
+        <button class="btn btn-publish btn-sm" id="btnPublishCloud" title="ยืนยันบันทึกตารางนี้ขึ้นระบบกลางเพื่อให้ทุกคนเห็นตรงกัน" hidden>
+          ✓ บันทึกอัปเดตให้ทีม
+        </button>
+      </div>
+      <div class="toolbar-divider"></div>
       <button class="btn btn-ghost btn-sm" id="btnExportJson" title="สำรองข้อมูลเป็นไฟล์ JSON">Export</button>
       <label class="btn btn-ghost btn-sm file-label" title="นำเข้าไฟล์ JSON">
         Import
@@ -88,6 +98,9 @@
 
   <!-- Conflict Alert Banner (shown automatically if any double-booking exists) -->
   <div class="conflict-banner no-print" id="conflictBanner" hidden></div>
+
+  <!-- Cloud Sync & Realtime Notification Banner -->
+  <div class="sync-banner no-print" id="syncBanner" hidden></div>
 
   <!-- Main Printable Board Canvas -->
   <main class="board-wrapper">
@@ -153,7 +166,7 @@
       </section>
     </div>
 
-    <footer class="app-version-footer">
+    <footer class="app-version-footer" id="appVersionFooter">
       <span>v0.0.0 · Demo (30-Day Trial)</span>
     </footer>
   </main>
@@ -393,6 +406,80 @@
     </div>
   </div>
 
+  <!-- Modal: Confirm Publish to Team -->
+  <div class="modal-backdrop" id="publishModal" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">ยืนยันบันทึกอัปเดตตารางให้ทีม</h3>
+          <p class="modal-sub" id="publishModalSub">เมื่อกดยืนยัน ทุกคนที่เปิดเว็บนี้จะเห็นตารางล่าสุดตรงกัน</p>
+        </div>
+        <button class="modal-close" data-close="publishModal">✕</button>
+      </div>
+      <form id="publishForm" class="modal-body">
+        <div class="publish-info-box" id="publishInfoBox"></div>
+        <div class="form-group">
+          <label>ชื่อผู้บันทึก / ผู้อัปเดต</label>
+          <input type="text" id="publishAuthorInput" class="form-control" required placeholder="เช่น ต้น, อาร์ท, PM" />
+        </div>
+        <div class="form-group">
+          <label>สรุปสิ่งที่แก้ (ไม่บังคับ — เพื่อแจ้งให้ทีมทราบ)</label>
+          <input type="text" id="publishNoteInput" class="form-control" placeholder="เช่น ยืนยันทีมลงตู้ขอนแก่น และเพิ่มวันนับกระบี่" />
+        </div>
+        <div id="publishConflictWarning" class="publish-conflict-box" hidden></div>
+        <div class="modal-footer space-between">
+          <button type="button" class="btn btn-ghost" data-close="publishModal">ยกเลิก (เก็บเป็น Draft ไว้ก่อน)</button>
+          <div class="modal-footer-right">
+            <button type="submit" class="btn btn-publish" id="btnConfirmPublish">✓ ยืนยันบันทึกอัปเดตให้ทีม</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Cloud Sync Settings (Supabase) -->
+  <div class="modal-backdrop" id="cloudModal" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">ตั้งค่าฐานข้อมูลกลาง (Supabase Realtime)</h3>
+          <p class="modal-sub">เชื่อมฐานข้อมูลกลางเพื่อให้ทุกคนเห็นตารางล่าสุดตรงกันเมื่อกดบันทึก</p>
+        </div>
+        <button class="modal-close" data-close="cloudModal">✕</button>
+      </div>
+      <form id="cloudForm" class="modal-body">
+        <div class="cloud-guide-box">
+          <strong>วิธีเชื่อมใช้งาน (ทำครั้งเดียว):</strong>
+          <ol>
+            <li>สร้างโปรเจกต์ฟรีที่ <code>supabase.com</code> แล้วรันไฟล์ <code>supabase_schema.sql</code> ใน SQL Editor</li>
+            <li>นำ <strong>Project URL</strong> และ <strong>anon public key</strong> จาก Project Settings → API มาวางด้านล่าง (หรือใส่ในไฟล์ <code>supabase-config.js</code> แล้วอัปขึ้น GitHub เพื่อให้ทีมเชื่อมอัตโนมัติทุกคน)</li>
+          </ol>
+        </div>
+        <div class="form-group">
+          <label>Supabase Project URL</label>
+          <input type="url" id="cloudUrlInput" class="form-control" placeholder="https://xxxxxxxxxxxx.supabase.co" />
+        </div>
+        <div class="form-group">
+          <label>Supabase Anon Key</label>
+          <textarea id="cloudKeyInput" class="form-control" rows="2" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."></textarea>
+        </div>
+        <div id="cloudTestMessage" class="cloud-test-msg" hidden></div>
+        <div class="modal-footer space-between">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-danger-outline" id="btnDisconnectCloud">ตัดการเชื่อมต่อ (ใช้ Local)</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btnPullCloudNow" style="height:34px;">ดึงข้อมูลล่าสุดจาก Cloud</button>
+          </div>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-ghost" data-close="cloudModal">ปิด</button>
+            <button type="submit" class="btn btn-primary">เชื่อมต่อ & ซิงก์</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="supabase-config.js"></script>
   <script src="data.js"></script>
   <script src="app.js"></script>
 </body>
