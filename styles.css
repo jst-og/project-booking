@@ -76,6 +76,26 @@ body {
   background: linear-gradient(135deg, #2563EB, #0D9488);
 }
 
+.version-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #92400E;
+  background: #FEF3C7;
+  border: 1px solid #FDE68A;
+  padding: 1px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.01em;
+}
+
+.board-version-footer {
+  margin-top: 14px;
+  text-align: right;
+  font-size: 11px;
+  font-weight: 500;
+  color: #94A3B8;
+  letter-spacing: 0.01em;
+}
+
 .project-picker-wrap {
   display: flex;
   align-items: center;
