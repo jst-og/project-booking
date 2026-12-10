@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JST Resource & People Booking Planner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Top Interactive Control Bar (hidden in Poster / Print mode) -->
+  <header class="app-toolbar no-print" id="appToolbar">
+    <div class="toolbar-left">
+      <div class="brand-badge">
+        <span class="brand-dot"></span>
+        <span>JST People Booking</span>
+      </div>
+
+      <div class="project-picker-wrap">
+        <select id="projectSelect" class="toolbar-select" title="เลือกโครงการ"></select>
+        <button class="btn btn-ghost btn-sm" id="btnNewProject" title="สร้างหน้า Template เปล่าใหม่">+ Template เปล่า</button>
+        <button class="btn btn-ghost btn-sm" id="btnDuplicateProject" title="ทำสำเนาแผนนี้">คัดลอก</button>
+        <button class="btn btn-ghost btn-sm btn-danger-text" id="btnDeleteProjectToolbar" title="ลบแผนที่เลือกอยู่">ลบแผน</button>
+      </div>
+    </div>
+
+    <div class="toolbar-center">
+      <div class="segmented-control" role="tablist" aria-label="มุมมองตาราง">
+        <button class="seg-btn active" data-view="team" id="viewTeamBtn">มุมมองทีม (Board)</button>
+        <button class="seg-btn" data-view="person" id="viewPersonBtn">รายบุคคล (People)</button>
+      </div>
+
+      <button class="btn btn-brush btn-sm" id="btnToggleBrush" title="เปิดโหมดระบายสีเพื่อจองช่องแบบรวดเร็ว">
+        <span class="brush-indicator"></span>
+        <span>โหมดระบายจองเร็ว</span>
+      </button>
+    </div>
+
+    <div class="toolbar-right">
+      <button class="btn btn-ghost btn-sm" id="btnManageSites">สถานที่ & สี</button>
+      <button class="btn btn-ghost btn-sm" id="btnManagePeople">รายชื่อคน</button>
+      <button class="btn btn-ghost btn-sm" id="btnProjectSettings">ตั้งค่าแผน</button>
+      <div class="toolbar-divider"></div>
+      <button class="btn btn-ghost btn-sm" id="btnExportJson" title="สำรองข้อมูลเป็นไฟล์ JSON">Export</button>
+      <label class="btn btn-ghost btn-sm file-label" title="นำเข้าไฟล์ JSON">
+        Import
+        <input type="file" id="inputImportJson" accept=".json" hidden />
+      </label>
+      <button class="btn btn-primary btn-sm" id="btnPosterMode" title="ซ่อนแถบเครื่องมือเพื่อแคปภาพหรือพิมพ์">
+        โหมดพรีเซนต์ / พิมพ์
+      </button>
+    </div>
+  </header>
+
+  <!-- Floating Exit Poster Mode button -->
+  <div class="poster-exit-bar no-print" id="posterExitBar" hidden>
+    <button class="btn btn-dark btn-sm" id="btnExitPoster">← กลับสู่โหมดแก้ไข</button>
+    <button class="btn btn-primary btn-sm" id="btnPrintBoard">พิมพ์ / บันทึก PDF</button>
+  </div>
+
+  <!-- Quick Paint Brush Palette Bar -->
+  <div class="brush-bar no-print" id="brushBar" hidden>
+    <div class="brush-bar-inner">
+      <span class="brush-title">🎨 พู่กันจองด่วน (คลิกช่องเพื่อลงข้อมูล / คลิกขวาเพื่อลบ):</span>
+      <div class="brush-controls">
+        <select id="brushSite" class="brush-select"></select>
+        <select id="brushType" class="brush-select">
+          <option value="work">ปฏิบัติงานหลัก (สีเข้ม)</option>
+          <option value="travel">เดินทาง (เส้นประ)</option>
+          <option value="onsite">อยู่หน้างาน (สีอ่อน)</option>
+          <option value="wait">รอ / วันหยุด (ลายทแยง)</option>
+          <option value="base">อยู่ฐาน / พัก (ข้อความ)</option>
+          <option value="erase">🧹 ล้างช่อง (Eraser)</option>
+        </select>
+        <select id="brushMode" class="brush-select">
+          <option value="flight">✈ เครื่องบิน</option>
+          <option value="van">🚐 รถตู้ / รถ</option>
+          <option value="none">ไม่แสดงไอคอน</option>
+        </select>
+        <input type="text" id="brushLabel" class="brush-input" placeholder="ข้อความ เช่น นับ วัน 1" value="นับ วัน 1" />
+        <input type="text" id="brushRoute" class="brush-input brush-route" placeholder="เส้นทาง (ถ้ามี) เช่น กทม. → ขอนแก่น" />
+      </div>
+      <button class="btn btn-ghost btn-xs" id="btnCloseBrush">ปิด</button>
+    </div>
+  </div>
+
+  <!-- Conflict Alert Banner (shown automatically if any double-booking exists) -->
+  <div class="conflict-banner no-print" id="conflictBanner" hidden></div>
+
+  <!-- Main Printable Board Canvas -->
+  <main class="board-wrapper">
+    <div class="board-canvas" id="boardCanvas">
+      <!-- Board Header -->
+      <div class="board-header">
+        <div class="board-title-group">
+          <div class="board-eyebrow" id="boardEyebrow" title="คลิกเพื่อแก้ไขหัวเรื่อง"></div>
+          <h1 class="board-title" id="boardTitle" title="คลิกเพื่อแก้ไขชื่อแผน"></h1>
+          <p class="board-subtitle" id="boardSubtitle" title="คลิกเพื่อแก้ไขรายละเอียด"></p>
+        </div>
+
+        <div class="board-header-right">
+          <div class="site-pills" id="headerSitePills"></div>
+          <div class="kpi-mini-row no-print" id="kpiMiniRow"></div>
+        </div>
+      </div>
+
+      <!-- Legend Strip -->
+      <div class="legend-strip">
+        <div class="legend-items">
+          <div class="legend-item">
+            <span class="legend-chip legend-chip-work"></span>
+            <span>ลงตู้ + EGAT เซ็นรับ / นับ / อบรม (สีเข้ม)</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-chip legend-chip-travel">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>
+            </span>
+            <span>เดินทาง (บิน / รถตู้)</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-chip legend-chip-onsite"></span>
+            <span>อยู่หน้างาน</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-chip legend-chip-wait"></span>
+            <span>รอ</span>
+          </div>
+        </div>
+
+        <div class="legend-hint no-print">
+          คลิกช่องเพื่อจอง/แก้ไข · คลิกหัววันเพื่อสลับวันหยุด
+        </div>
+      </div>
+
+      <!-- Timeline Grid -->
+      <div class="timeline-scroll">
+        <div class="timeline-grid" id="timelineGrid">
+          <!-- Rendered dynamically by app.js -->
+        </div>
+      </div>
+
+      <!-- Add Row Quick Actions (hidden in poster/print) -->
+      <div class="board-actions-row no-print" id="boardActionsRow">
+        <button class="btn btn-outline btn-sm" id="btnAddTeamRow">+ เพิ่มแถวจัดทีม / Booking คน</button>
+        <button class="btn btn-outline btn-sm" id="btnAddSiteQuick">+ เพิ่มสถานที่</button>
+      </div>
+
+      <!-- Bottom Summary Cards + Travel Manifest -->
+      <section class="summary-section" id="summarySection">
+        <!-- Rendered dynamically by app.js -->
+      </section>
+    </div>
+  </main>
+
+  <!-- Modal: Cell Booking Editor -->
+  <div class="modal-backdrop" id="cellModal" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="cellModalTitle">จอง / แก้ไขตาราง</h3>
+          <p class="modal-sub" id="cellModalSub"></p>
+        </div>
+        <button class="modal-close" data-close="cellModal">✕</button>
+      </div>
+      <form id="cellForm" class="modal-body">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label>สถานที่ (Site)</label>
+            <select id="cellSite" class="form-control"></select>
+          </div>
+          <div class="form-group">
+            <label>ประเภทกิจกรรม</label>
+            <select id="cellType" class="form-control">
+              <option value="work">ปฏิบัติงานหลัก (สีเข้ม)</option>
+              <option value="travel">เดินทาง (เส้นประ)</option>
+              <option value="onsite">อยู่หน้างาน (สีอ่อน)</option>
+              <option value="wait">รอ / วันหยุด (ลายทแยง)</option>
+              <option value="base">อยู่ฐาน / พัก (ข้อความ)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>ข้อความที่แสดงในช่อง <span class="label-hint">(ขึ้นบรรทัดใหม่ได้)</span></label>
+          <textarea id="cellLabel" class="form-control" rows="2" placeholder="เช่น ลงตู้ 6 ตู้ หรือ นับ วัน 1"></textarea>
+          <div class="preset-chips" id="cellPresets"></div>
+        </div>
+
+        <div id="cellTravelFields" class="travel-box" hidden>
+          <div class="form-row-2">
+            <div class="form-group">
+              <label>รูปแบบการเดินทาง</label>
+              <select id="cellMode" class="form-control">
+                <option value="flight">✈ เครื่องบิน</option>
+                <option value="van">🚐 รถตู้ / รถยนต์</option>
+                <option value="none">ไม่ระบุไอคอน</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>เส้นทางสำหรับตารางเที่ยวเดินทาง</label>
+              <input type="text" id="cellRoute" class="form-control" placeholder="เช่น กทม. → ขอนแก่น" />
+            </div>
+          </div>
+        </div>
+
+        <div id="cellWorkExtraFields" class="extra-travel-box" hidden>
+          <div class="form-group">
+            <label>สรุปกิจกรรมเข้าการ์ดสถานที่ (ไม่บังคับ)</label>
+            <input type="text" id="cellSummaryGroup" class="form-control" placeholder="เช่น ลงตู้ 6 ตู้ + EGAT เซ็นรับ, นับอุปกรณ์, อบรม" />
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="cellHasExtraTravel" />
+            <span>มีเที่ยวเดินทางเพิ่มในวันเดียวกัน (เช่น ทำงานเสร็จแล้วบินกลับเย็น)</span>
+          </label>
+          <div id="cellExtraTravelDetail" class="form-row-2 mt-8" hidden>
+            <div class="form-group">
+              <label>พาหนะเที่ยวเพิ่ม</label>
+              <select id="cellExtraMode" class="form-control">
+                <option value="flight">✈ เครื่องบิน</option>
+                <option value="van">🚐 รถตู้ / รถยนต์</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>เส้นทางเที่ยวเพิ่ม</label>
+              <input type="text" id="cellExtraRoute" class="form-control" placeholder="เช่น กระบี่ → กทม. (เย็น)" />
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer space-between">
+          <button type="button" class="btn btn-danger-outline" id="btnClearCell">ลบการจองช่องนี้</button>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-ghost" data-close="cellModal">ยกเลิก</button>
+            <button type="submit" class="btn btn-primary">บันทึกช่องนี้</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Team / Assignment Row Editor -->
+  <div class="modal-backdrop" id="teamModal" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="teamModalTitle">จัดการทีม & Booking คน</h3>
+          <p class="modal-sub">ตั้งชื่อทีม/ภารกิจ และเลือกสมาชิกจากรายชื่อคนในระบบ</p>
+        </div>
+        <button class="modal-close" data-close="teamModal">✕</button>
+      </div>
+      <form id="teamForm" class="modal-body">
+        <div class="form-group">
+          <label>ชื่อทีม / ภารกิจ</label>
+          <input type="text" id="teamNameInput" class="form-control" required placeholder="เช่น ทีมอบรม, ทีมนับ สุโขทัย → ขอนแก่น" />
+        </div>
+
+        <div class="form-group">
+          <div class="label-row">
+            <label>เลือกสมาชิกในทีม (<span id="teamSelectedCount">0</span> คน)</label>
+            <button type="button" class="btn-link" id="btnQuickAddPerson">+ เพิ่มคนใหม่</button>
+          </div>
+          <div class="quick-add-inline" id="quickAddPersonBox" hidden>
+            <input type="text" id="quickPersonName" class="form-control" placeholder="ชื่อเล่น / ชื่อพนักงาน" />
+            <input type="text" id="quickPersonRole" class="form-control" placeholder="ตำแหน่ง (เช่น วิศวกร)" />
+            <button type="button" class="btn btn-primary btn-sm" id="btnSaveQuickPerson">เพิ่ม</button>
+          </div>
+          <div class="people-picker-grid" id="teamPeoplePicker"></div>
+        </div>
+
+        <div class="modal-footer space-between">
+          <button type="button" class="btn btn-danger-outline" id="btnDeleteTeam" hidden>ลบทีมนี้</button>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-ghost" data-close="teamModal">ยกเลิก</button>
+            <button type="submit" class="btn btn-primary">บันทึกทีม</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Manage People Pool -->
+  <div class="modal-backdrop" id="peopleModal" hidden>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">คลังรายชื่อบุคลากร (People Roster)</h3>
+          <p class="modal-sub">เพิ่ม/ลบรายชื่อพนักงาน และดูจำนวนวันที่ถูก Booking ในแผนนี้</p>
+        </div>
+        <button class="modal-close" data-close="peopleModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="addPersonForm" class="inline-form">
+          <input type="text" id="newPersonName" class="form-control" placeholder="ชื่อ (เช่น ชิน, นุ, Ciro)" required />
+          <input type="text" id="newPersonRole" class="form-control" placeholder="บทบาท / ทีมหลัก (เช่น ทีมอบรม)" />
+          <input type="text" id="newPersonBase" class="form-control form-w-sm" placeholder="ฐาน" value="กทม." />
+          <button type="submit" class="btn btn-primary">+ เพิ่มคน</button>
+        </form>
+        <div class="roster-table-wrap">
+          <table class="roster-table" id="peopleRosterTable">
+            <thead>
+              <tr>
+                <th>ชื่อ</th>
+                <th>บทบาท / หน้าที่</th>
+                <th>ฐาน</th>
+                <th>วันทำงานที่ถูกจอง</th>
+                <th>สถานะ</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="peopleRosterBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Manage Sites -->
+  <div class="modal-backdrop" id="sitesModal" hidden>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">จัดการสถานที่หน้างาน & สีประจำไซต์</h3>
+          <p class="modal-sub">กำหนดสถานที่ สีแยกตามจังหวัด/ไซต์ และหมายเหตุในการ์ดสรุปด้านล่าง</p>
+        </div>
+        <button class="modal-close" data-close="sitesModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="addSiteForm" class="inline-form">
+          <input type="text" id="newSiteName" class="form-control" placeholder="ชื่อสถานที่ (เช่น ระยอง, ขอนแก่น)" required />
+          <select id="newSiteColor" class="form-control form-w-md"></select>
+          <button type="submit" class="btn btn-primary">+ เพิ่มสถานที่</button>
+        </form>
+        <div id="sitesList" class="sites-manage-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Project Settings -->
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title">ตั้งค่าแผนงาน & ช่วงวันที่</h3>
+          <p class="modal-sub">ปรับหัวข้อ ช่วงวันที่เริ่ม–สิ้นสุด และวันหยุดหน้างาน</p>
+        </div>
+        <button class="modal-close" data-close="settingsModal">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <div class="form-group">
+          <label>หัวเรื่องย่อยด้านบน (Eyebrow)</label>
+          <input type="text" id="setEyebrow" class="form-control" />
+        </div>
+        <div class="form-group">
+          <label>ชื่อแผนงานหลัก (Title)</label>
+          <input type="text" id="setTitle" class="form-control" required />
+        </div>
+        <div class="form-group">
+          <label>คำอธิบาย / เงื่อนไขสรุป (Subtitle)</label>
+          <textarea id="setSubtitle" class="form-control" rows="2"></textarea>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label>วันที่เริ่มต้น</label>
+            <input type="date" id="setStartDate" class="form-control" required />
+          </div>
+          <div class="form-group">
+            <label>วันที่สิ้นสุด (แนะนำ 5–21 วัน)</label>
+            <input type="date" id="setEndDate" class="form-control" required />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>เมืองฐานหลัก (Base City)</label>
+          <input type="text" id="setBaseCity" class="form-control" value="กทม." />
+        </div>
+
+        <div class="modal-footer space-between">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-danger-outline" id="btnDeleteProject">ลบแผนนี้</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btnResetDemo" style="height:34px;">โหลดตัวอย่าง EGAT ERS</button>
+          </div>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-ghost" data-close="settingsModal">ยกเลิก</button>
+            <button type="submit" class="btn btn-primary">บันทึกการตั้งค่า</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
